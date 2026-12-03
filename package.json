@@ -6,6 +6,7 @@
 	"sideEffects": false,
 	"exports": {
 		"./codemirror": "./src/codemirror/index.ts",
+		"./emphasis": "./src/emphasis.ts",
 		"./spec/kml.tmLanguage.json": "./spec/kml.tmLanguage.json"
 	},
 	"dependencies": {

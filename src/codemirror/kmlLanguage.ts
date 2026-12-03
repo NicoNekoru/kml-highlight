@@ -2,9 +2,10 @@ import {
 	HighlightStyle,
 	LanguageSupport,
 	StreamLanguage,
-	type StringStream,
+	StringStream,
 } from '@codemirror/language'
-import { tags } from '@lezer/highlight'
+import { Tag, tags } from '@lezer/highlight'
+import { EmphasisMatcher, type EmphasisRange } from '../emphasis.ts'
 import {
 	type LegacyCodeMode,
 	readLegacyToken,
@@ -19,18 +20,27 @@ type KmlState = {
 	inDollarDisplay: boolean
 	inBracketDisplay: boolean
 	inHtmlFence: boolean
-	/** Bold / italic nesting (KML does not cross newlines). */
-	inlineStack: ('b' | 'i')[]
+	/**
+	 * Bold, italic and highlights on this line; null until its first inline
+	 * token. The stream sees one line at a time, so one that continues on the
+	 * next line is not paired.
+	 */
+	emphasis: EmphasisRange[] | null
+	/** Style of the whole line, e.g. a heading. Emphasis is added to it. */
+	lineStyle: 'heading' | 'list' | 'quote' | null
 	codeInnerMode: LegacyCodeMode | null
 	codeInnerState: unknown
 	/** Heuristic: previous non-blank line was a list marker line. */
 	listContinuationCandidate: boolean
 }
 
+const markTag = Tag.define()
+
 const escapableInlineChars = new Set([
 	'\\',
 	'$',
 	'*',
+	'=',
 	'`',
 	'[',
 	']',
@@ -43,6 +53,7 @@ const escapableInlineChars = new Set([
 	'<',
 	'>',
 	'|',
+	'.',
 ])
 
 function trimmedFrom(stream: StringStream, pos: number): string {
@@ -74,27 +85,84 @@ function findUnescaped(line: string, needle: string, from: number): number {
 	return -1
 }
 
-function toggleBold(state: KmlState) {
-	const s = state.inlineStack
-	if (s.length && s[s.length - 1] === 'b') s.pop()
-	else s.push('b')
+function runLength(line: string, pos: number): number {
+	let n = 0
+	while (pos + n < line.length && line[pos + n] === line[pos]) n++
+	return n
 }
 
-function toggleItalic(state: KmlState) {
-	const s = state.inlineStack
-	if (s.length && s[s.length - 1] === 'i') s.pop()
-	else s.push('i')
+/** Inline code closes at a run of exactly as many backticks as opened it. */
+function findBacktickRun(line: string, width: number, from: number): number {
+	let pos = line.indexOf('`', from)
+	while (pos >= 0) {
+		const escaped = isEscapedAt(line, pos)
+		const run = escaped ? 1 : runLength(line, pos)
+		if (!escaped && run === width) return pos
+		pos = line.indexOf('`', pos + run)
+	}
+	return -1
 }
 
-function stackStyleTag(state: KmlState): string | null {
-	const { inlineStack: st } = state
-	if (!st.length) return null
-	const hasB = st.includes('b')
-	const hasI = st.includes('i')
-	if (hasB && hasI) return 'strong em'
-	if (hasB) return 'strong'
-	if (hasI) return 'em'
-	return null
+/** Pair the emphasis delimiters of one line, starting at `from`. */
+function scanEmphasis(line: string, from: number): EmphasisRange[] {
+	const matcher = new EmphasisMatcher()
+	const ranges: EmphasisRange[] = []
+	// Emphasis does not cross table cells.
+	const isTableRow = /^\s*\|/.test(line.slice(from))
+	const stream = new StringStream(line, 4, 4)
+	stream.pos = from
+	while (!stream.eol()) {
+		if (eatAtomic(stream)) continue
+		const at = stream.pos
+		const run = runLength(line, at)
+		if (line[at] === '\\' && isEscapableInlineChar(line[at + 1])) {
+			stream.pos = at + 2
+		} else if (line[at] === '*') {
+			ranges.push(...matcher.stars(at, run))
+			stream.pos = at + run
+		} else if (line[at] === '=') {
+			const after = line.charAt(at + run)
+			ranges.push(
+				...matcher.equals(
+					at,
+					run,
+					line.charAt(at - 1),
+					isTableRow && after === '|' ? '' : after,
+				),
+			)
+			stream.pos = at + run
+		} else {
+			if (isTableRow && line[at] === '|') matcher.reset()
+			stream.pos = at + 1
+		}
+	}
+	// Emphasis still being typed is shown up to the end of the line.
+	for (const { kind, from } of matcher.unclosed) {
+		ranges.push({
+			kind,
+			from,
+			contentFrom: from + (kind === 'strong' ? 2 : 1),
+			contentTo: line.length,
+			to: line.length,
+		})
+	}
+	return ranges
+}
+
+function emphasisAt(ranges: EmphasisRange[], pos: number): string | null {
+	const kinds = ranges
+		.filter((range) => pos >= range.from && pos < range.to)
+		.map((range) => range.kind)
+	return kinds.sort().join(' ') || null
+}
+
+/** Where the delimiter that covers `pos` ends, or -1. */
+function delimiterEnd(ranges: EmphasisRange[], pos: number): number {
+	for (const { from, contentFrom, contentTo, to } of ranges) {
+		if (pos >= from && pos < contentFrom) return contentFrom
+		if (pos >= contentTo && pos < to) return to
+	}
+	return -1
 }
 
 function looksLikeBlockStartText(text: string): boolean {
@@ -123,11 +191,8 @@ function nextDelimiterIndex(line: string, pos: number): number {
 			i++
 			continue
 		}
-		if (line.startsWith('**', i) && !isEscapedAt(line, i)) return i
+		if (line[i] === '*' || line.startsWith('==', i)) return i
 		if (line.startsWith('$$', i) && !isEscapedAt(line, i)) return i
-		if (line[i] === '*' && line[i + 1] !== '*' && !isEscapedAt(line, i)) {
-			return i
-		}
 		if (line[i] === '`' && !isEscapedAt(line, i)) return i
 		if (line[i] === '$' && line[i + 1] !== '$' && !isEscapedAt(line, i)) {
 			return i
@@ -146,15 +211,9 @@ function eatBacktickRun(
 	line: string,
 	pos: number,
 ): string {
-	let n = 0
-	while (pos + n < line.length && line[pos + n] === '`') n++
+	const n = runLength(line, pos)
 	stream.pos = pos + n
-	if (n === 0) {
-		stream.next()
-		return 'code'
-	}
-	const fence = '`'.repeat(n)
-	const close = findUnescaped(line, fence, stream.pos)
+	const close = findBacktickRun(line, n, stream.pos)
 	if (close >= 0) {
 		stream.pos = close + n
 	} else {
@@ -228,9 +287,9 @@ function consumeKmlFootnote(stream: StringStream): boolean {
 	return false
 }
 
-function consumeBracedAfter(stream: StringStream, openLen: 2 | 3): boolean {
+function consumeBracedAfter(stream: StringStream): boolean {
 	const line = stream.string
-	let pos = stream.pos + openLen
+	let pos = stream.pos + 2
 	let depth = 1
 	while (pos < line.length) {
 		if (
@@ -282,139 +341,80 @@ function tokenFrontmatterLine(stream: StringStream): string | null {
 	return 'string'
 }
 
-function tokenInlineRich(stream: StringStream, state: KmlState): string | null {
+/**
+ * Consume one construct that holds no emphasis: code, math, a link and so on.
+ * Returns its style, or null if none starts here.
+ */
+function eatAtomic(stream: StringStream): string | null {
 	const line = stream.string
 	const pos = stream.pos
+	if (isEscapedAt(line, pos)) return null
 
-	if (line.startsWith('<br>', pos) && !isEscapedAt(line, pos)) {
+	if (line.startsWith('<br>', pos)) {
 		stream.pos += 4
 		return 'keyword'
 	}
 
-	if (line[pos] === '`' && !isEscapedAt(line, pos)) {
-		return eatBacktickRun(stream, line, pos)
-	}
+	if (line[pos] === '`') return eatBacktickRun(stream, line, pos)
 
-	if (line.startsWith('$$', pos) && !isEscapedAt(line, pos)) {
-		const close = findUnescaped(line, '$$', pos + 2)
-		if (close > pos) {
-			stream.pos = close + 2
-			return 'atom'
-		}
-		stream.pos = pos + 2
+	if (line[pos] === '$') {
+		const delimiter = line[pos + 1] === '$' ? '$$' : '$'
+		const start = pos + delimiter.length
+		const close = findUnescaped(line, delimiter, start)
+		stream.pos = close >= 0 ? close + delimiter.length : start
 		return 'atom'
 	}
 
-	if (
-		line[pos] === '$' &&
-		(pos + 1 >= line.length || line[pos + 1] !== '$') &&
-		!isEscapedAt(line, pos)
-	) {
-		const close = findUnescaped(line, '$', pos + 1)
-		if (close > pos) {
-			stream.pos = close + 1
-			return 'atom'
-		}
-		stream.next()
+	if (line.startsWith('\\(', pos) || line.startsWith('\\[', pos)) {
+		const close = findUnescaped(
+			line,
+			line[pos + 1] === '(' ? '\\)' : '\\]',
+			pos + 2,
+		)
+		stream.pos = close >= 0 ? close + 2 : pos + 1
+		return close >= 0 ? 'atom' : 'meta'
+	}
+
+	if (consumeKmlFootnote(stream)) return 'string.special'
+
+	if (consumeKmlLink(stream)) return 'link'
+
+	if (line.startsWith('^{', pos) || line.startsWith('_{', pos)) {
+		if (!consumeBracedAfter(stream)) stream.pos = pos + 2
 		return 'atom'
 	}
 
-	if (line.startsWith('\\(', pos) && !isEscapedAt(line, pos)) {
-		const end = findUnescaped(line, '\\)', pos + 2)
-		if (end >= 0) {
-			stream.pos = end + 2
-			return 'atom'
-		}
-		stream.next()
-		return 'meta'
-	}
-
-	if (line.startsWith('\\[', pos) && !isEscapedAt(line, pos)) {
-		const end = findUnescaped(line, '\\]', pos + 2)
-		if (end >= 0) {
-			stream.pos = end + 2
-			return 'atom'
-		}
-		stream.next()
-		return 'meta'
-	}
-
-	if (line[pos] === '\\' && isEscapableInlineChar(line[pos + 1])) {
-		stream.pos = pos + 2
-		return stackStyleTag(state)
-	}
-
-	if (line.startsWith('**', pos) && !isEscapedAt(line, pos)) {
-		stream.pos = pos + 2
-		toggleBold(state)
-		return 'strong'
-	}
-
-	if (line[pos] === '*' && line[pos + 1] !== '*' && !isEscapedAt(line, pos)) {
-		stream.pos = pos + 1
-		toggleItalic(state)
-		return 'em'
-	}
-
-	if (!isEscapedAt(line, pos) && consumeKmlFootnote(stream)) {
-		return 'string.special'
-	}
-
-	if (
-		line[pos] === '[' &&
-		!isEscapedAt(line, pos) &&
-		consumeKmlLink(stream)
-	) {
-		return 'link'
-	}
-
-	if (line.startsWith('^{', pos) && !isEscapedAt(line, pos)) {
-		if (consumeBracedAfter(stream, 2)) return 'atom'
-		stream.pos = pos + 2
-		return 'atom'
-	}
-
-	if (line.startsWith('_{', pos) && !isEscapedAt(line, pos)) {
-		if (consumeBracedAfter(stream, 2)) return 'atom'
-		stream.pos = pos + 2
-		return 'atom'
-	}
-
-	if (line.startsWith('\\n', pos) && !isEscapedAt(line, pos)) {
+	if (line.startsWith('\\n', pos)) {
 		stream.pos += 2
 		return 'keyword'
 	}
 
-	const nx = nextDelimiterIndex(line, pos)
-	const st = stackStyleTag(state)
-	if (nx < 0) {
-		if (stream.eol()) return null
-		stream.next()
-		return st
-	}
-	if (nx > pos) {
-		stream.pos = nx
-		return st
-	}
-
-	if (!stream.eol()) stream.next()
-	return st
+	return null
 }
 
-function tokenHeadingRest(stream: StringStream, state: KmlState): void {
-	while (!stream.eol()) {
-		stream.eatSpace()
-		if (stream.eol()) break
-		if (stream.match(/^\{#([^}\\]|\\.)+\}/, false)) {
-			stream.match(/^\{#([^}\\]|\\.)+\}/)
-			continue
-		}
-		const before = stream.pos
-		tokenInlineRich(stream, state)
-		if (stream.pos === before) {
-			stream.next()
-		}
+function tokenInlineRich(stream: StringStream, state: KmlState): string | null {
+	const line = stream.string
+	const pos = stream.pos
+	state.emphasis ??= scanEmphasis(line, pos)
+	const style = emphasisAt(state.emphasis, pos)
+
+	const atomic = eatAtomic(stream)
+	if (atomic) return style?.includes('mark') ? `${atomic} mark` : atomic
+
+	if (line[pos] === '\\' && isEscapableInlineChar(line[pos + 1])) {
+		stream.pos = pos + 2
+		return style
 	}
+
+	if (line[pos] === '*' || line[pos] === '=') {
+		const end = delimiterEnd(state.emphasis, pos)
+		stream.pos = end >= 0 ? end : pos + runLength(line, pos)
+		return style
+	}
+
+	const next = nextDelimiterIndex(line, pos)
+	stream.pos = next > pos ? next : pos + 1
+	return style
 }
 
 function initCodeInnerState(state: KmlState, stream: StringStream) {
@@ -429,10 +429,7 @@ function initCodeInnerState(state: KmlState, stream: StringStream) {
 }
 
 function copyKmlState(state: KmlState): KmlState {
-	const next: KmlState = {
-		...state,
-		inlineStack: [...state.inlineStack],
-	}
+	const next: KmlState = { ...state }
 	if (state.codeInnerMode?.copyState && state.codeInnerState != null) {
 		next.codeInnerState = state.codeInnerMode.copyState(
 			state.codeInnerState,
@@ -462,7 +459,8 @@ const kmlStream = StreamLanguage.define<KmlState>({
 			inDollarDisplay: false,
 			inBracketDisplay: false,
 			inHtmlFence: false,
-			inlineStack: [],
+			emphasis: null,
+			lineStyle: null,
 			codeInnerMode: null,
 			codeInnerState: null,
 			listContinuationCandidate: false,
@@ -475,6 +473,7 @@ const kmlStream = StreamLanguage.define<KmlState>({
 
 	tokenTable: {
 		code: tags.monospace,
+		mark: markTag,
 		hr: tags.contentSeparator,
 		tag: tags.tagName,
 	},
@@ -482,15 +481,8 @@ const kmlStream = StreamLanguage.define<KmlState>({
 	token(stream, state) {
 		if (stream.sol()) {
 			state.line += 1
-			const blockish =
-				state.inCodeBlock ||
-				state.inFrontmatter ||
-				state.inDollarDisplay ||
-				state.inBracketDisplay ||
-				state.inHtmlFence
-			if (!blockish) {
-				state.inlineStack = []
-			}
+			state.emphasis = null
+			state.lineStyle = null
 		}
 
 		if (state.inHtmlFence) {
@@ -590,7 +582,7 @@ const kmlStream = StreamLanguage.define<KmlState>({
 				) as RegExpExecArray
 				const body = m[2]
 				if (!looksLikeBlockStartText(body)) {
-					stream.skipToEnd()
+					state.lineStyle = 'quote'
 					return 'quote'
 				}
 			}
@@ -661,14 +653,9 @@ const kmlStream = StreamLanguage.define<KmlState>({
 
 			if (trim.startsWith('#')) {
 				state.listContinuationCandidate = false
-				if (stream.match(/^#\[\d+\]/)) {
-					tokenHeadingRest(stream, state)
-					return 'header'
-				}
-				if (stream.match(/^#+/)) {
-					tokenHeadingRest(stream, state)
-					return 'header'
-				}
+				stream.match(/^#(?:\[\d+\]|#*)/)
+				state.lineStyle = 'heading'
+				return 'heading'
 			}
 
 			if (
@@ -677,15 +664,21 @@ const kmlStream = StreamLanguage.define<KmlState>({
 				stream.match(/^=\[[^\]]+\](?:\s|$)/) ||
 				stream.match(/^=(?:\s|$)/) ||
 				stream.match(/^=(?:[0-9]+|[A-Za-z]+)[.)]?\s+/) ||
-				stream.match(/^(?:[0-9]+|[A-Za-z]+)[.)](?:\s+|$)/)
+				stream.match(
+					/^(?:[0-9]{1,3}|[A-Za-z]|[ivx]+|[IVX]+)[.)](?:\s+|$)/,
+				)
 			) {
 				state.listContinuationCandidate = true
-				stream.skipToEnd()
+				state.lineStyle = 'list'
 				return 'list'
 			}
 		}
 
-		return tokenInlineRich(stream, state)
+		const start = stream.pos
+		const style = tokenInlineRich(stream, state)
+		if (!state.lineStyle) return style
+		const emphasis = emphasisAt(state.emphasis ?? [], start)
+		return emphasis ? `${state.lineStyle} ${emphasis}` : state.lineStyle
 	},
 })
 
@@ -699,6 +692,7 @@ export const kmlHighlightStyle = HighlightStyle.define([
 	{ tag: tags.tagName, class: 'cm-tag' },
 	{ tag: tags.strong, class: 'cm-strong' },
 	{ tag: tags.emphasis, class: 'cm-em' },
+	{ tag: markTag, class: 'cm-mark' },
 	{ tag: tags.link, class: 'cm-link' },
 	{ tag: tags.url, class: 'cm-url' },
 	{ tag: tags.string, class: 'cm-string' },
